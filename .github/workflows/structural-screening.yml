@@ -1,0 +1,128 @@
+name: Structural Screening Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      project_slug:
+        description: "Project folder slug under runs/"
+        required: true
+        type: string
+      mode:
+        description: "Pipeline execution mode"
+        required: true
+        default: "skip-md"
+        type: choice
+        options:
+          - skip-md
+          - smoke-test
+          - strict-redock
+          - full
+
+concurrency:
+  group: screening-${{ inputs.project_slug }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  screen:
+    name: Screening (${{ inputs.project_slug }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+
+    steps:
+      - name: 1. Checkout project files
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            runs/${{ inputs.project_slug }}
+
+      - name: 2. Setup cached scientific stack
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: screening
+          cache-environment: true
+          cache-environment-key: screening-v1-linux64
+          create-args: >-
+            -c conda-forge -c bioconda
+            python=3.11
+            numpy
+            pandas
+            scipy
+            matplotlib
+            seaborn
+            rdkit
+            openbabel
+            vina
+            smina
+            biopython
+            requests
+            openmm
+            pdbfixer
+            meeko
+            zip
+            curl
+
+      - name: 3. Verify inputs & tools
+        shell: bash -el {0}
+        run: |
+          WORK="runs/${{ inputs.project_slug }}"
+          if [ ! -d "$WORK" ]; then
+            echo "::error::Project directory $WORK not found in repository."
+            exit 1
+          fi
+          cd "$WORK"
+          chmod +x run_pipeline.sh run_local.sh scripts/*.sh scripts/*.py 2>/dev/null || true
+          echo "Python: $(python3 --version)"
+          command -v vina && vina --version || echo "::warning::vina not found on PATH"
+          command -v smina && echo "smina OK" || echo "::warning::smina not found on PATH"
+          command -v obabel && obabel -V || echo "::warning::obabel not found on PATH"
+          python3 -c "import rdkit, numpy, pandas, scipy, Bio; print('Core Python stack OK')"
+          echo "Staged files:"
+          find . -maxdepth 3 -not -path './results*' | sort | head -n 60
+
+      - name: 4. Run screening pipeline
+        shell: bash -el {0}
+        run: |
+          set -euo pipefail
+          WORK="runs/${{ inputs.project_slug }}"
+          cd "$WORK"
+          mkdir -p results logs
+          MODE="${{ inputs.mode }}"
+          FLAG="--skip-md"
+          case "$MODE" in
+            smoke-test) FLAG="--smoke-test" ;;
+            strict-redock) FLAG="--strict-redock" ;;
+            full) FLAG="" ;;
+            *) FLAG="--skip-md" ;;
+          esac
+          echo "Launching run_pipeline.sh ${FLAG:-'(full)'} for ${{ inputs.project_slug }}"
+          bash run_pipeline.sh $FLAG 2>&1 | tee logs/github_pipeline.log
+
+      - name: 5. Package results archive
+        if: always()
+        shell: bash -el {0}
+        run: |
+          SLUG="${{ inputs.project_slug }}"
+          WORK="runs/${SLUG}"
+          OUT_ZIP="${GITHUB_WORKSPACE}/${SLUG}_github_results.zip"
+          if [ ! -d "$WORK" ]; then
+            mkdir -p /tmp/empty_res
+            echo "Project folder missing" > /tmp/empty_res/error.txt
+            (cd /tmp/empty_res && zip -q "$OUT_ZIP" error.txt)
+            exit 0
+          fi
+          cd "$WORK"
+          mkdir -p results logs
+          zip -r -q "$OUT_ZIP" results logs config -x "*.trr" -x "*.xtc" -x "*.cpt" -x "*.edr" 2>/dev/null || true
+          ls -lh "$OUT_ZIP"
+
+      - name: 6. Upload results artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.project_slug }}_github_results
+          path: ${{ inputs.project_slug }}_github_results.zip
+          retention-days: 14
+          if-no-files-found: warn
